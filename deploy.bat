@@ -202,8 +202,126 @@ powershell.exe -NoProfile -Command ^
     "if($remote) { docker.exe cp ($env:CONTAINER+':'+$env:REMOTE+'/seed_manifest.lst') '.'; if($LASTEXITCODE -ne 0){throw 'Cannot retrieve seed manifest'} }" ^
     "$entries=@(Get-Content -LiteralPath 'seed_manifest.lst' | Where-Object { $_.Trim() }); $files=@(Get-ChildItem -LiteralPath 'dml' -Filter 'master-*.csv'); if($entries.Count -eq 0 -or $entries.Count -ne $files.Count){throw 'CSV manifest mismatch'};" ^
     "$expected=@{}; foreach($entry in $entries){ if($entry -notmatch '^([a-z_]+)\|([A-Za-z_,]+)$'){throw 'Invalid seed manifest'}; $table=$Matches[1]; $columns=$Matches[2]; $header=Get-Content -LiteralPath ('dml/master-'+$table+'.csv') -Encoding UTF8 -TotalCount 1; if($header -ine $columns){throw ('Unexpected CSV header: '+$table)}; $expected[$table]=@(Get-Content -LiteralPath ('dml/master-'+$table+'.csv') -Encoding UTF8).Count-1; if(-not $remote -and -not (Test-Path -LiteralPath ('seed_'+$table+'.ctl'))){throw ('Missing control file: '+$table)} }" ^
-    "$password=[System.Net.NetworkCredential]::new('',(Read-Host 'Enter master schema password' -AsSecureString)).Password; if(-not $password){throw 'Password required'}; $OutputEncoding=[System.Text.UTF8Encoding]::new($false); $q=[char]34; $user='\'+$q+'master\'+$q+'@'+$env:CONNECT;" ^
-    "$a=[char]39; Set-Content -LiteralPath 'seed_login.par' -Value ('userid='+$a+$q+'master'+$q+'@'+$env:CONNECT+$a) -Encoding Ascii; if($remote){docker.exe cp 'seed_login.par' ($env:CONTAINER+':'+$env:REMOTE+'/seed_login.par'); if($LASTEXITCODE -ne 0){throw 'Cannot copy SQL*Loader login parameters'}};" ^
+    "$password=[System.Net.NetworkCredential]::new('',(Read-Host 'Enter master schema password' -AsSecureString)).Password; if(-not $password){throw 'Password required'}; $OutputEncoding=[System.Text.UTF8Encoding]::new($false); $q=[char]34; $user='\'+$q+'master\'+$q+'@MOSIPDB';" ^
+    "if($env:CONNECT -notmatch '^//([A-Za-z0-9.-]+):([0-9]{1,5})/([A-Za-z0-9._-]+)
+    "function Invoke-Client($exe,$parameters){ if($remote){ $password | & docker.exe exec -i -e 'NLS_LANG=AMERICAN_AMERICA.AL32UTF8' -e ('TNS_ADMIN='+$env:REMOTE) -w $env:REMOTE $env:CONTAINER $exe @parameters } else { $password | & $exe @parameters }; if($LASTEXITCODE -ne 0){throw ($exe+' failed: '+$LASTEXITCODE)} }" ^
+    "function Read-LoadLog($table){$log='seed_'+$table+'.log'; if($remote){$output=& docker.exe exec $env:CONTAINER cat ($env:REMOTE+'/'+$log); if($LASTEXITCODE -ne 0){throw 'Cannot read loader log'}; return ($output -join [Environment]::NewLine)}; return (Get-Content -LiteralPath $log -Raw -Encoding UTF8)}" ^
+    "$verify=@('WHENEVER OSERROR EXIT FAILURE ROLLBACK','WHENEVER SQLERROR EXIT FAILURE ROLLBACK','SET SERVEROUTPUT ON','DECLARE n NUMBER;','BEGIN'); $total=0;" ^
+    "foreach($entry in $entries){ $table=($entry -split '\|')[0]; Write-Host ('Loading master-'+$table+'.csv'); try { Invoke-Client 'sqlldr' @('parfile=seed_login.par',('control=seed_'+$table+'.ctl'),('log=seed_'+$table+'.log'),('bad=seed_'+$table+'.bad')) } catch { try { Write-Host (Read-LoadLog $table) } catch {}; throw }; $log=Read-LoadLog $table; $countMatches=[regex]::Matches($log,'(?im)^\s*(\d+)\s+Rows?\s+successfully loaded\.'); if($countMatches.Count -ne 1){throw ('Cannot verify SQL*Loader count for '+$table)}; $count=[int]$countMatches[0].Groups[1].Value; if($count -ne $expected[$table]){throw ('Source row count mismatch: '+$table+' expected '+$expected[$table]+' loaded '+$count)}; $total+=$count; $qualified=$q+'master'+$q+'.'+$q+$table+$q; $verify+=('  SELECT COUNT(*) INTO n FROM '+$qualified+';'); $verify+=('  IF n <> '+$count+' THEN RAISE_APPLICATION_ERROR(-20004,''Unexpected row count: '+$table+'''); END IF;') }" ^
+    "$verify+=@('END;','/','@seed_finish.sql','EXIT FAILURE ROLLBACK'); Set-Content -LiteralPath 'seed_verify.sql' -Value $verify -Encoding Ascii; if($remote){docker.exe cp 'seed_verify.sql' ($env:CONTAINER+':'+$env:REMOTE+'/seed_verify.sql'); if($LASTEXITCODE -ne 0){throw 'Cannot copy verification script'}};" ^
+    "Invoke-Client 'sqlplus' @('-L','-S',$user,'@seed_verify.sql'); Write-Host ('Verified '+$total+' CSV seed rows in '+$entries.Count+' tables.'); exit 0"
+if errorlevel 1 goto cleanup
+goto success
+
+:native_failed
+popd
+goto cleanup
+
+:success
+set "RESULT=0"
+echo.
+echo SUCCESS: masterdata table and seed checks passed.
+echo Expected: 63 application tables, 3 sequences, 1 materialized view.
+echo Seed row counts verified against the CSV files.
+goto cleanup
+
+:cleanup
+if not "%RESULT%"=="0" (
+    if defined REMOTE_CREATED docker exec -w "%REMOTE%" "%CONTAINER%" sh -c "if test -f seed_controls.sql; then grep -E 'ORA-|SP2-|PLS-' seed_controls.sql || true; fi" 2>nul
+    if defined LOCAL_CREATED if exist "%WORK%\seed_controls.sql" findstr /R /C:"ORA-" /C:"SP2-" /C:"PLS-" "%WORK%\seed_controls.sql"
+)
+if defined REMOTE_CREATED docker exec "%CONTAINER%" rm -rf "%REMOTE%" >nul 2>&1
+if defined LOCAL_CREATED rmdir /S /Q "%WORK%" >nul 2>&1
+popd
+goto finish
+
+:finish
+if not "%RESULT%"=="0" (
+    echo.
+    echo Deployment stopped or cancelled. Review the messages above.
+    echo No automatic database cleanup was attempted.
+    echo Do not rerun DDL on a partially created schema or seed an already populated schema.
+)
+echo.
+pause
+exit /b %RESULT%
+
+:make_system
+set "SQL=%WORK%\system.sql"
+> "%SQL%" echo WHENEVER OSERROR EXIT FAILURE ROLLBACK
+>>"%SQL%" echo WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+>>"%SQL%" echo SET ECHO OFF
+>>"%SQL%" echo SET VERIFY OFF
+>>"%SQL%" echo SET SERVEROUTPUT ON
+>>"%SQL%" echo DECLARE
+>>"%SQL%" echo   n NUMBER;
+>>"%SQL%" echo BEGIN
+>>"%SQL%" echo   IF SYS_CONTEXT^('USERENV','SESSION_USER'^) != 'SYSTEM' OR SYS_CONTEXT^('USERENV','CON_NAME'^) = 'CDB$ROOT' THEN
+>>"%SQL%" echo     RAISE_APPLICATION_ERROR^(-20001,'Connect as SYSTEM to the target PDB.'^);
+>>"%SQL%" echo   END IF;
+>>"%SQL%" echo   SELECT COUNT^(*^) INTO n FROM nls_database_parameters WHERE parameter='NLS_CHARACTERSET' AND value='AL32UTF8';
+>>"%SQL%" echo   IF n != 1 THEN RAISE_APPLICATION_ERROR^(-20002,'AL32UTF8 database character set required for original multilingual seed text.'^); END IF;
+>>"%SQL%" echo   SELECT COUNT^(*^) INTO n FROM all_users WHERE UPPER^(username^) IN ^('MASTER','MASTERUSER'^);
+>>"%SQL%" echo   IF n != 0 THEN RAISE_APPLICATION_ERROR^(-20003,'Existing master/masteruser detected. Use mode 2 or 3 if appropriate.'^); END IF;
+>>"%SQL%" echo END;
+>>"%SQL%" echo /
+>>"%SQL%" echo @db.sql
+>>"%SQL%" echo @role_dbuser.sql
+>>"%SQL%" echo EXIT SUCCESS
+if not exist "%SQL%" exit /b 1
+exit /b 0
+
+:make_owner
+set "SQL=%WORK%\owner.sql"
+> "%SQL%" echo WHENEVER OSERROR EXIT FAILURE ROLLBACK
+>>"%SQL%" echo WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+>>"%SQL%" echo SET ECHO OFF
+>>"%SQL%" echo SET VERIFY OFF
+>>"%SQL%" echo SET DEFINE OFF
+>>"%SQL%" echo SET SERVEROUTPUT ON
+>>"%SQL%" echo DECLARE
+>>"%SQL%" echo   n NUMBER;
+>>"%SQL%" echo BEGIN
+>>"%SQL%" echo   IF SYS_CONTEXT^('USERENV','SESSION_USER'^) != 'master' OR SYS_CONTEXT^('USERENV','CON_NAME'^) = 'CDB$ROOT' THEN
+>>"%SQL%" echo     RAISE_APPLICATION_ERROR^(-20001,'Connect as lowercase master in the target PDB.'^);
+>>"%SQL%" echo   END IF;
+>>"%SQL%" echo   SELECT COUNT^(*^) INTO n FROM nls_database_parameters WHERE parameter='NLS_CHARACTERSET' AND value='AL32UTF8';
+>>"%SQL%" echo   IF n != 1 THEN RAISE_APPLICATION_ERROR^(-20002,'AL32UTF8 database character set required for original multilingual seed text.'^); END IF;
+if "%MODE%"=="SEED" goto owner_preflight_end
+>>"%SQL%" echo   SELECT COUNT^(*^) INTO n FROM all_users WHERE username='masteruser';
+>>"%SQL%" echo   IF n != 1 THEN RAISE_APPLICATION_ERROR^(-20003,'Create the lowercase masteruser first.'^); END IF;
+>>"%SQL%" echo   SELECT COUNT^(*^) INTO n FROM user_objects WHERE object_type IN ^('TABLE','VIEW','SEQUENCE','INDEX','MATERIALIZED VIEW'^);
+>>"%SQL%" echo   IF n != 0 THEN RAISE_APPLICATION_ERROR^(-20004,'Schema already contains objects. DDL not executed.'^); END IF;
+
+:owner_preflight_end
+>>"%SQL%" echo END;
+>>"%SQL%" echo /
+if "%MODE%"=="SEED" goto owner_verify
+>>"%SQL%" echo SET FEEDBACK OFF
+>>"%SQL%" echo PROMPT Creating masterdata tables and constraints...
+>>"%SQL%" echo @ddl.sql
+>>"%SQL%" echo PROMPT Applying masterdata grants...
+>>"%SQL%" echo @grants.sql
+
+:owner_verify
+>>"%SQL%" echo DECLARE
+>>"%SQL%" echo   n NUMBER;
+>>"%SQL%" echo BEGIN
+>>"%SQL%" echo   SELECT COUNT^(*^) INTO n FROM user_tables WHERE table_name != 'mv_syncjob_max_times';
+>>"%SQL%" echo   IF n != 63 THEN RAISE_APPLICATION_ERROR^(-20005,'Expected 63 masterdata tables. Seed not executed.'^); END IF;
+>>"%SQL%" echo   SELECT COUNT^(*^) INTO n FROM user_sequences;
+>>"%SQL%" echo   IF n != 3 THEN RAISE_APPLICATION_ERROR^(-20006,'Expected 3 sequences. Seed not executed.'^); END IF;
+>>"%SQL%" echo   SELECT COUNT^(*^) INTO n FROM user_mviews WHERE mview_name='mv_syncjob_max_times';
+>>"%SQL%" echo   IF n != 1 THEN RAISE_APPLICATION_ERROR^(-20007,'Expected mv_syncjob_max_times. Seed not executed.'^); END IF;
+>>"%SQL%" echo   DBMS_OUTPUT.PUT_LINE^('Table, sequence and materialized view counts verified.'^);
+>>"%SQL%" echo END;
+>>"%SQL%" echo /
+>>"%SQL%" echo @dml.sql
+>>"%SQL%" echo EXIT SUCCESS
+if not exist "%SQL%" exit /b 1
+exit /b 0
+){throw 'Invalid connection target'}; $descriptor='MOSIPDB=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST='+$Matches[1]+')(PORT='+$Matches[2]+'))(CONNECT_DATA=(SERVICE_NAME='+$Matches[3]+')))'; Set-Content -LiteralPath 'tnsnames.ora' -Value $descriptor -Encoding Ascii; $env:TNS_ADMIN=$env:WORK;" ^
+    "$a=[char]39; Set-Content -LiteralPath 'seed_login.par' -Value ('userid='+$a+$q+'master'+$q+'@MOSIPDB'+$a) -Encoding Ascii; if($remote){foreach($f in @('tnsnames.ora','seed_login.par')){docker.exe cp $f ($env:CONTAINER+':'+$env:REMOTE+'/'+$f); if($LASTEXITCODE -ne 0){throw ('Cannot copy SQL*Loader connection file: '+$f)}}};" ^
     "function Invoke-Client($exe,$parameters){ if($remote){ $password | & docker.exe exec -i -e 'NLS_LANG=AMERICAN_AMERICA.AL32UTF8' -w $env:REMOTE $env:CONTAINER $exe @parameters } else { $password | & $exe @parameters }; if($LASTEXITCODE -ne 0){throw ($exe+' failed: '+$LASTEXITCODE)} }" ^
     "function Read-LoadLog($table){$log='seed_'+$table+'.log'; if($remote){$output=& docker.exe exec $env:CONTAINER cat ($env:REMOTE+'/'+$log); if($LASTEXITCODE -ne 0){throw 'Cannot read loader log'}; return ($output -join [Environment]::NewLine)}; return (Get-Content -LiteralPath $log -Raw -Encoding UTF8)}" ^
     "$verify=@('WHENEVER OSERROR EXIT FAILURE ROLLBACK','WHENEVER SQLERROR EXIT FAILURE ROLLBACK','SET SERVEROUTPUT ON','DECLARE n NUMBER;','BEGIN'); $total=0;" ^
